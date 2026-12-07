@@ -389,20 +389,25 @@ async function setStakeToOne(client, rect, contextId) {
   }
   let previous = snapshot.stake;
   let unchanged = 0;
-  for (let count = 0; count < 100 && snapshot.stake !== "1"; count += 1) {
-    await clickRelative(client, rect, 0.645, 0.865);
+  const isOne = (value) => Math.abs(Number(value) - 1) < 0.0001;
+  for (let count = 0; count < 100 && !isOne(snapshot.stake); count += 1) {
+    const stakeValue = Number(snapshot.stake);
+    if (!Number.isFinite(stakeValue)) throw new Error(`無法讀取押注值：${snapshot.stake}`);
+    // 小於 1 時按右側「＋」，大於 1 時按左側「－」。
+    const controlX = stakeValue < 1 ? 0.72 : 0.645;
+    await clickRelative(client, rect, controlX, 0.865);
     await sleep(120);
     snapshot = await sceneSnapshot(client, contextId);
     if (snapshot.stake === previous) unchanged += 1;
     else unchanged = 0;
     previous = snapshot.stake;
-    if (unchanged >= 5 && snapshot.stake !== "1") {
-      throw new Error(`押注值停在 ${snapshot.stake}，無法降到1`);
+    if (unchanged >= 5 && !isOne(snapshot.stake)) {
+      throw new Error(`押注值停在 ${snapshot.stake}，無法調整到1`);
     }
   }
   await sleep(800);
   snapshot = await sceneSnapshot(client, contextId);
-  if (snapshot.stake !== "1") throw new Error(`押注驗證失敗：${snapshot.stake}`);
+  if (!isOne(snapshot.stake)) throw new Error(`押注驗證失敗：${snapshot.stake}`);
   log("押注已由 Cocos 節點確認為1");
 }
 
@@ -509,7 +514,7 @@ async function runDisplayRoutine(client) {
   await setButtonStatus(client, "展示：設定押注1");
   await setStakeToOne(client, rect, context.id);
   const finalCheck = await sceneSnapshot(client, context.id);
-  if (!finalCheck.demo || finalCheck.stake !== "1") {
+  if (!finalCheck.demo || Math.abs(Number(finalCheck.stake) - 1) >= 0.0001) {
     throw new Error("旋轉前最終檢查失敗");
   }
   const balanceValue = Number(String(finalCheck.balance || "").replaceAll(",", ""));
