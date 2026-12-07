@@ -338,6 +338,18 @@ async function sceneSnapshot(client, contextId) {
     let autoSpinning = false;
     let autoDialog = false;
     let infiniteOption = false;
+    let stakeMinus = null;
+    let stakePlus = null;
+    const nodeRatio = (node) => {
+      try {
+        const uiTransform = (node._components || []).find((component) =>
+          component && typeof component.convertToWorldSpaceAR === "function");
+        const point = uiTransform?.convertToWorldSpaceAR(window.cc.v3(0, 0, 0));
+        const visible = window.cc?.view?.getVisibleSize?.();
+        if (!point || !visible?.width || !visible?.height) return null;
+        return { x: point.x / visible.width, y: 1 - point.y / visible.height };
+      } catch { return null; }
+    };
     const visit = (node, depth = 0) => {
       if (!node || depth > 25) return;
       const name = String(node.name || node._name || "");
@@ -355,12 +367,14 @@ async function sceneSnapshot(client, contextId) {
       if (name === "stopAutoBtn" && active) autoSpinning = true;
       if (name === "AutoSpinView" && active) autoDialog = true;
       if (name === "-1" && active) infiniteOption = true;
+      if (name === "minusBtn" && active) stakeMinus = nodeRatio(node);
+      if (name === "plusBtn" && active) stakePlus = nodeRatio(node);
       for (const child of node.children || node._children || []) visit(child, depth + 1);
     };
     visit(scene);
     return {
       stake, balance, demo, machineDialog, startGame, spinning, autoSpinning,
-      autoDialog, infiniteOption,
+      autoDialog, infiniteOption, stakeMinus, stakePlus,
     };
   })()`, contextId);
 }
@@ -394,8 +408,10 @@ async function setStakeToOne(client, rect, contextId) {
     const stakeValue = Number(snapshot.stake);
     if (!Number.isFinite(stakeValue)) throw new Error(`無法讀取押注值：${snapshot.stake}`);
     // 小於 1 時按右側「＋」，大於 1 時按左側「－」。
-    const controlX = stakeValue < 1 ? 0.72 : 0.645;
-    await clickRelative(client, rect, controlX, 0.865);
+    const control = stakeValue < 1
+      ? (snapshot.stakePlus || { x: 0.827, y: 0.893 })
+      : (snapshot.stakeMinus || { x: 0.645, y: 0.893 });
+    await clickRelative(client, rect, control.x, control.y);
     await sleep(120);
     snapshot = await sceneSnapshot(client, contextId);
     if (snapshot.stake === previous) unchanged += 1;
