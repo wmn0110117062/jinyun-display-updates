@@ -248,11 +248,23 @@ async function getGameFrame(client) {
 
 async function waitForGameContext(client, timeoutMs = 60000) {
   const deadline = Date.now() + timeoutMs;
+  let lastContextRefresh = 0;
   while (Date.now() < deadline) {
     const frame = await getGameFrame(client);
     if (frame) {
-      const context = [...client.contexts.values()].find((item) =>
+      let context = [...client.contexts.values()].find((item) =>
         item.auxData?.frameId === frame.id && item.auxData?.isDefault === true);
+      if (!context && Date.now() - lastContextRefresh >= 2000) {
+        // Qt WebEngine 跨來源 iframe 重新導向時，偶爾不會送出新的 context 事件。
+        // 重新啟用 Runtime 會重送目前所有 execution contexts。
+        lastContextRefresh = Date.now();
+        client.contexts.clear();
+        await client.send("Runtime.disable");
+        await client.send("Runtime.enable");
+        await sleep(150);
+        context = [...client.contexts.values()].find((item) =>
+          item.auxData?.frameId === frame.id && item.auxData?.isDefault === true);
+      }
       if (context) {
         const ready = await client.evaluate(`(() => ({
           readyState: document.readyState,
@@ -340,6 +352,9 @@ async function sceneSnapshot(client, contextId) {
     let infiniteOption = false;
     let stakeMinus = null;
     let stakePlus = null;
+    let freeGameStart = null;
+    let freeGameFinish = null;
+    let freeGameTimes = null;
     const nodeRatio = (node) => {
       try {
         const uiTransform = (node._components || []).find((component) =>
@@ -369,12 +384,30 @@ async function sceneSnapshot(client, contextId) {
       if (name === "-1" && active) infiniteOption = true;
       if (name === "minusBtn" && active) stakeMinus = nodeRatio(node);
       if (name === "plusBtn" && active) stakePlus = nodeRatio(node);
+      if (name === "fgTimes" && active && strings.length) freeGameTimes = strings[0];
+      if (name === "startBtn" && active) {
+        const parents = [];
+        let parent = node.parent || node._parent;
+        for (let level = 0; parent && level < 5; level += 1, parent = parent.parent || parent._parent) {
+          parents.push(String(parent.name || parent._name || ""));
+        }
+        if (parents.includes("FGAlertView")) freeGameStart = nodeRatio(node);
+      }
+      if (name === "finishBtn" && active) {
+        const parents = [];
+        let parent = node.parent || node._parent;
+        for (let level = 0; parent && level < 5; level += 1, parent = parent.parent || parent._parent) {
+          parents.push(String(parent.name || parent._name || ""));
+        }
+        if (parents.includes("FGAlertView")) freeGameFinish = nodeRatio(node);
+      }
       for (const child of node.children || node._children || []) visit(child, depth + 1);
     };
     visit(scene);
     return {
       stake, balance, demo, machineDialog, startGame, spinning, autoSpinning,
       autoDialog, infiniteOption, stakeMinus, stakePlus,
+      freeGameStart, freeGameFinish, freeGameTimes,
     };
   })()`, contextId);
 }
@@ -404,7 +437,7 @@ async function setStakeToOne(client, rect, contextId) {
   let previous = snapshot.stake;
   let unchanged = 0;
   const isOne = (value) => Math.abs(Number(value) - 1) < 0.0001;
-  for (let count = 0; count < 100 && !isOne(snapshot.stake); count += 1) {
+  for (let count = 0; count < 600 && !isOne(snapshot.stake); count += 1) {
     const stakeValue = Number(snapshot.stake);
     if (!Number.isFinite(stakeValue)) throw new Error(`無法讀取押注值：${snapshot.stake}`);
     // 小於 1 時按右側「＋」，大於 1 時按左側「－」。
@@ -458,6 +491,42 @@ async function startInfiniteAuto(client, rect, contextId) {
   );
   if (!snapshot?.autoSpinning) throw new Error("無限自動旋轉未成功啟動");
   return snapshot;
+}
+
+async function resumeFreeGameIfNeeded(client) {
+  try {
+    const { context } = await waitForGameContext(client, 2500);
+    const snapshot = await sceneSnapshot(client, context.id);
+    const action = snapshot.freeGameFinish || snapshot.freeGameStart;
+    if (!action) return false;
+    const finishing = Boolean(snapshot.freeGameFinish);
+    const rect = await getFrameRect(client);
+    if (finishing) {
+      log(`偵測到免費遊戲結束提示（獎金 ${snapshot.freeGameTimes || "未知"}），自動點擊關閉`);
+    } else {
+      log(`偵測到免費遊戲開始提示（${snapshot.freeGameTimes || "未知"} 次），自動點擊開始`);
+    }
+    await clickRelative(
+      client,
+      rect,
+      action.x,
+      action.y,
+    );
+    const afterAction = await waitForSceneCondition(
+      client,
+      context.id,
+      (state) => !state.freeGameStart && !state.freeGameFinish,
+      5000,
+    );
+    if (finishing && !afterAction?.autoSpinning && !afterAction?.spinning) {
+      log("免費遊戲結束後自動旋轉已停止，重新啟動無限自動");
+      const restarted = await startInfiniteAuto(client, rect, context.id);
+      log(`免費遊戲結束後無限自動已恢復：${restarted.autoSpinning}`);
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function runDisplayRoutine(client) {
@@ -579,12 +648,13 @@ async function main() {
     while (true) {
       try {
         await ensureDisplayButton(client);
+        const resumedFreeGame = await resumeFreeGameIfNeeded(client);
         const idleMs = await getIdleMs();
         const userInactive = idleMs >= 30000;
         if (!userInactive) idleTriggered = false;
         const manualRequested = consumeDisplayRequest();
         const playing = userInactive ? await isGamePlaying(client) : false;
-        if (!userInactive || playing) {
+        if (!userInactive || playing || resumedFreeGame) {
           eligibleIdleSince = null;
         } else if (eligibleIdleSince === null) {
           eligibleIdleSince = Date.now();
