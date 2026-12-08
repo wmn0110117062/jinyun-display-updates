@@ -6,7 +6,9 @@ const path = require("node:path");
 
 const DEBUG_PORT = Number(process.env.JINYUN_DEBUG_PORT || 9222);
 const HOME_URL = "https://xinyun.5899.ws/";
-const TARGET_GAME = "戰神賽特2覺醒之力";
+const PRIMARY_GAME = "戰神賽特2覺醒之力";
+// 大廳實際顯示名稱；使用完整名稱可避免誤點清單中的舊版「雷神之錘」。
+const TUESDAY_MAINTENANCE_GAME = "雷神之錘 II：雷霆風暴";
 const IDLE_THRESHOLD_MS = 30 * 60 * 1000;
 const POLL_INTERVAL_MS = 5000;
 const MIN_DEMO_BALANCE = 10;
@@ -25,6 +27,23 @@ const log = (message) => {
   process.stdout.write(line);
   try { fs.appendFileSync(LOG_PATH, line, "utf8"); } catch { /* best effort */ }
 };
+
+function getScheduledGame(now = new Date()) {
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat("en-US", {
+      timeZone: "Asia/Taipei",
+      weekday: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    }).formatToParts(now)
+      .filter((part) => part.type !== "literal")
+      .map((part) => [part.type, part.value]),
+  );
+  const hour = Number(parts.hour);
+  const inTuesdayMaintenance = parts.weekday === "Tue" && hour >= 10 && hour < 12;
+  return inTuesdayMaintenance ? TUESDAY_MAINTENANCE_GAME : PRIMARY_GAME;
+}
 
 function runPowerShell(file) {
   return new Promise((resolve, reject) => {
@@ -126,12 +145,15 @@ async function invokeRelogin() {
 
 function consumeDisplayRequest() {
   try {
-    if (!fs.existsSync(DISPLAY_REQUEST_PATH)) return false;
+    if (!fs.existsSync(DISPLAY_REQUEST_PATH)) return null;
+    const request = fs.readFileSync(DISPLAY_REQUEST_PATH, "utf8").trim();
     fs.unlinkSync(DISPLAY_REQUEST_PATH);
-    return true;
+    if (request === "primary") return "primary";
+    if (request === "alternate") return "alternate";
+    return "scheduled";
   } catch (error) {
     log(`讀取展示按鈕請求失敗：${error.message}`);
-    return false;
+    return null;
   }
 }
 
@@ -148,7 +170,7 @@ async function setButtonStatus(client, text) {
   void text;
 }
 
-async function waitForLobby(client) {
+async function waitForLobby(client, targetGame) {
   await client.send("Page.navigate", { url: HOME_URL });
   const deadline = Date.now() + 90000;
   let reloginInvoked = false;
@@ -168,7 +190,7 @@ async function waitForLobby(client) {
       return {
         loginRequired: text.includes("玩家登入"),
         ageGate,
-        lobbyReady: text.includes("熱門遊戲") && text.includes(${JSON.stringify(TARGET_GAME)}),
+        lobbyReady: text.includes("熱門遊戲") && text.includes(${JSON.stringify(targetGame)}),
         closeCount: closeButtons.length,
       };
     })()`);
@@ -205,9 +227,9 @@ async function waitForLobby(client) {
   throw new Error("回到主大廳逾時");
 }
 
-async function clickTargetGame(client) {
+async function clickTargetGame(client, targetGame) {
   const result = await client.evaluate(`(() => {
-    const name = ${JSON.stringify(TARGET_GAME)};
+    const name = ${JSON.stringify(targetGame)};
     const visible = (element) => {
       const style = getComputedStyle(element);
       const box = element.getBoundingClientRect();
@@ -221,13 +243,14 @@ async function clickTargetGame(client) {
     target.click();
     return true;
   })()`);
-  if (!result) throw new Error("熱門遊戲中找不到戰神賽特2覺醒之力");
+  if (!result) throw new Error(`熱門遊戲中找不到${targetGame}`);
 }
 
 function isGameFrameUrl(rawUrl) {
   try {
     const url = new URL(rawUrl);
-    return /^play\.godee/i.test(url.hostname);
+    return /^play\.godee/i.test(url.hostname) ||
+      /^ts2gamesite\.royalgaming777\.com$/i.test(url.hostname);
   } catch {
     return false;
   }
@@ -274,7 +297,8 @@ async function waitForGameContext(client, timeoutMs = 60000) {
             return box.width > 0 && box.height > 0;
           }).length
         }))()`, context.id);
-        if (ready.readyState === "complete" && (ready.canvasCount > 0 || ready.cocosReady)) {
+        // 部分 RSG 遊戲會長時間維持 interactive，但 Canvas 與 Cocos 場景已可操作。
+        if (ready.canvasCount > 0 || ready.cocosReady) {
           return { frame, context };
         }
       }
@@ -289,7 +313,11 @@ async function getFrameRect(client) {
     const frames = [...document.querySelectorAll("iframe")].map((element) => {
       const box = element.getBoundingClientRect();
       let preferred = false;
-      try { preferred = /^play\\.godee/i.test(new URL(element.src).hostname); } catch {}
+      try {
+        const host = new URL(element.src).hostname;
+        preferred = /^play\\.godee/i.test(host) ||
+          /^ts2gamesite\\.royalgaming777\\.com$/i.test(host);
+      } catch {}
       return { element, box, preferred, area: box.width * box.height };
     }).filter((item) => item.box.width > 0 && item.box.height > 0);
     const selected = frames.find((item) => item.preferred) ||
@@ -343,13 +371,19 @@ async function sceneSnapshot(client, contextId) {
     const scene = window.cc?.director?.getScene?.();
     let stake = null;
     let balance = null;
-    let demo = false;
+    // RSG 試玩機不顯示 DEMO 文字，改由其試玩啟動參數辨識。
+    let demo = /(?:[?&]wspath=RewardableSlotUser(?:&|$)|[?&]m=4(?:&|$))/i.test(location.search);
     let machineDialog = false;
     let startGame = false;
+    let startGamePoint = null;
     let spinning = false;
     let autoSpinning = false;
     let autoDialog = false;
     let infiniteOption = false;
+    let infiniteOptionPoint = null;
+    let autoMaxOption = null;
+    let autoButton = null;
+    let autoConfirm = null;
     let stakeMinus = null;
     let stakePlus = null;
     let freeGameStart = null;
@@ -372,18 +406,57 @@ async function sceneSnapshot(client, contextId) {
       const strings = (node._components || [])
         .map((component) => typeof component?.string === "string" ? component.string : null)
         .filter(Boolean);
-      if (name === "stake" && active && strings.length) stake = strings[0];
-      if (name === "balanceLabel" && active && strings.length) balance = strings[0];
+      if ((name === "stake" || name === "BetValue") && active && strings.length) stake = strings[0];
+      if ((name === "balanceLabel" || name === "CreditValue") && active && strings.length) balance = strings[0];
       // DEMO 標籤位於可隱藏的使用者資訊父層；節點本身仍是測試機識別依據。
       if (node.active !== false && strings.some((value) => value.replace(/\\s/g, "") === "DEMO")) demo = true;
+      if (name === "DemoBtn" && active) demo = true;
       if (active && strings.includes("選擇機台")) machineDialog = true;
       if (active && strings.includes("開始遊戲")) startGame = true;
+      if (name === "BtnStart" && active) {
+        startGame = true;
+        startGamePoint = nodeRatio(node);
+      }
       if (name === "QuickStopBtn" && active) spinning = true;
+      if (name === "SpinAnm" && active) spinning = true;
       if (name === "stopAutoBtn" && active) autoSpinning = true;
+      if (name === "AutoPlayCount" && active && strings.length) autoSpinning = true;
       if (name === "AutoSpinView" && active) autoDialog = true;
+      if (name === "NumberOfSpins" && active) autoDialog = true;
       if (name === "-1" && active) infiniteOption = true;
       if (name === "minusBtn" && active) stakeMinus = nodeRatio(node);
       if (name === "plusBtn" && active) stakePlus = nodeRatio(node);
+      if (name === "BetMinusBtn" && active) stakeMinus = nodeRatio(node);
+      if (name === "BetPlusBtn" && active) stakePlus = nodeRatio(node);
+      if (name === "AutoPlayBtn" && active) autoButton = nodeRatio(node);
+      if (name === "AutoSpinsNewPC" && active) {
+        const optionStrings = [];
+        const collectStrings = (optionNode, optionDepth = 0) => {
+          if (!optionNode || optionDepth > 4) return;
+          for (const component of optionNode._components || []) {
+            if (typeof component?.string === "string") optionStrings.push(component.string);
+          }
+          for (const child of optionNode.children || optionNode._children || []) {
+            collectStrings(child, optionDepth + 1);
+          }
+        };
+        collectStrings(node);
+        const optionPoint = nodeRatio(node);
+        if (optionStrings.some((value) => value.replaceAll(",", "").trim() === "500")) {
+          autoMaxOption = optionPoint;
+        } else if (optionPoint?.x > 0.7 && optionStrings.length === 0) {
+          infiniteOption = true;
+          infiniteOptionPoint = optionPoint;
+        }
+      }
+      if (name === "ConfirmBtn" && active) {
+        const parents = [];
+        let parent = node.parent || node._parent;
+        for (let level = 0; parent && level < 6; level += 1, parent = parent.parent || parent._parent) {
+          parents.push(String(parent.name || parent._name || ""));
+        }
+        if (parents.some((value) => /^AutoPlayPanel/i.test(value))) autoConfirm = nodeRatio(node);
+      }
       if (name === "fgTimes" && active && strings.length) freeGameTimes = strings[0];
       if (name === "startBtn" && active) {
         const parents = [];
@@ -404,9 +477,15 @@ async function sceneSnapshot(client, contextId) {
       for (const child of node.children || node._children || []) visit(child, depth + 1);
     };
     visit(scene);
+    // 雷神的 ∞ 是圖示而非文字節點；它固定排列在 500 選項右側一格。
+    if (!infiniteOption && autoDialog && autoMaxOption && /royalgaming777\.com$/i.test(location.hostname)) {
+      infiniteOption = true;
+      infiniteOptionPoint = { x: Math.min(0.98, autoMaxOption.x + 0.0742), y: autoMaxOption.y };
+    }
     return {
-      stake, balance, demo, machineDialog, startGame, spinning, autoSpinning,
-      autoDialog, infiniteOption, stakeMinus, stakePlus,
+      stake, balance, demo, machineDialog, startGame, startGamePoint, spinning, autoSpinning,
+      autoDialog, infiniteOption, infiniteOptionPoint, autoMaxOption, autoButton, autoConfirm,
+      stakeMinus, stakePlus,
       freeGameStart, freeGameFinish, freeGameTimes,
     };
   })()`, contextId);
@@ -469,20 +548,34 @@ async function startInfiniteAuto(client, rect, contextId) {
 
   if (!snapshot.autoDialog) {
     log("開啟自動旋轉選單");
-    await clickRelative(client, rect, 0.829, 0.736);
+    const autoButton = snapshot.autoButton || { x: 0.829, y: 0.736 };
+    await clickRelative(client, rect, autoButton.x, autoButton.y);
     snapshot = await waitForSceneCondition(
       client,
       contextId,
-      (state) => state.autoDialog && state.infiniteOption,
+      (state) => state.autoDialog && (state.infiniteOption || state.autoMaxOption),
       5000,
     );
   }
-  if (!snapshot?.autoDialog || !snapshot.infiniteOption) {
-    throw new Error("找不到自動旋轉的無限選項");
+  if (!snapshot?.autoDialog || (!snapshot.infiniteOption && !snapshot.autoMaxOption)) {
+    throw new Error("找不到自動旋轉選項");
   }
 
-  log("選擇無限自動旋轉");
-  await clickRelative(client, rect, 0.578, 0.576);
+  if (snapshot.infiniteOption) {
+    log("選擇無限自動旋轉");
+    const infinitePoint = snapshot.infiniteOptionPoint || { x: 0.578, y: 0.576 };
+    await clickRelative(client, rect, infinitePoint.x, infinitePoint.y);
+    if (snapshot.infiniteOptionPoint) {
+      await sleep(300);
+      const afterOption = await sceneSnapshot(client, contextId);
+      const confirmPoint = afterOption.autoConfirm || snapshot.autoConfirm || { x: 0.583, y: 0.792 };
+      log("確認雷神無限自動模式");
+      await clickRelative(client, rect, confirmPoint.x, confirmPoint.y);
+    }
+  } else {
+    log("雷神無無限選項，選擇500次並在結束後自動續播");
+    await clickRelative(client, rect, snapshot.autoMaxOption.x, snapshot.autoMaxOption.y);
+  }
   snapshot = await waitForSceneCondition(
     client,
     contextId,
@@ -529,20 +622,25 @@ async function resumeFreeGameIfNeeded(client) {
   }
 }
 
-async function runDisplayRoutine(client) {
+async function runDisplayRoutine(client, forcedGame = null) {
   log("展示流程開始");
-  if (await isGamePlaying(client)) {
+  if (!forcedGame && await isGamePlaying(client)) {
     log("遊戲已在旋轉或無限自動中，保留目前播放，不重新進入遊戲");
     await setButtonStatus(client, "展示");
     return;
   }
+  const targetGame = forcedGame || getScheduledGame();
+  log(forcedGame
+    ? `手動指定遊戲：${targetGame}`
+    : `台北時間排程選擇遊戲：${targetGame}`);
   await setButtonStatus(client, "展示：回大廳");
-  await waitForLobby(client);
+  await waitForLobby(client, targetGame);
   log("主大廳確認完成");
   await setButtonStatus(client, "展示：開啟遊戲");
-  await clickTargetGame(client);
-  const { context } = await waitForGameContext(client);
+  await clickTargetGame(client, targetGame);
+  const { frame, context } = await waitForGameContext(client);
   const rect = await getFrameRect(client);
+  const isRsgGame = /royalgaming777\.com/i.test(frame.url || "");
 
   const intro = await waitForSceneCondition(
     client,
@@ -552,9 +650,16 @@ async function runDisplayRoutine(client) {
   );
   let machine = null;
   if (!intro?.stake) {
-    log(intro?.startGame ? "點擊開始遊戲" : "介紹頁未提供文字節點，使用相對座標備援");
-    for (const yRatio of [0.92, 0.88]) {
-      await clickRelative(client, rect, 0.5, yRatio);
+    log(isRsgGame ? "點擊遊戲介紹空白區域" :
+      (intro?.startGame ? "點擊開始遊戲" : "介紹頁未提供文字節點，使用相對座標備援"));
+    const introPoints = isRsgGame
+      ? [{ x: 0.5, y: 0.55 }, ...(intro?.startGamePoint ? [intro.startGamePoint] : []), { x: 0.5, y: 0.8 }]
+      : (intro?.startGamePoint
+          ? [intro.startGamePoint]
+          : [{ x: 0.5, y: 0.8 }, { x: 0.5, y: 0.92 }, { x: 0.5, y: 0.88 }]);
+    for (let pointIndex = 0; pointIndex < introPoints.length; pointIndex += 1) {
+      const point = introPoints[pointIndex];
+      await clickRelative(client, rect, point.x, point.y);
       machine = await waitForSceneCondition(
         client,
         context.id,
@@ -562,7 +667,7 @@ async function runDisplayRoutine(client) {
         7000,
       );
       if (machine?.machineDialog || machine?.stake) break;
-      log(`開始遊戲尚未進入，改用備援位置 ${yRatio === 0.92 ? "2/2" : "完成"}`);
+      log(`開始遊戲尚未進入，備援位置 ${pointIndex + 1}/${introPoints.length}`);
     }
   }
 
@@ -667,7 +772,12 @@ async function main() {
           if (idleRequested) idleTriggered = true;
           eligibleIdleSince = null;
           try {
-            await runDisplayRoutine(client);
+            const forcedGame = manualRequested === "primary"
+              ? PRIMARY_GAME
+              : manualRequested === "alternate"
+                ? TUESDAY_MAINTENANCE_GAME
+                : null;
+            await runDisplayRoutine(client, forcedGame);
           } catch (error) {
             log(`展示流程失敗：${error.message}`);
             await ensureDisplayButton(client);
