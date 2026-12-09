@@ -374,6 +374,7 @@ async function sceneSnapshot(client, contextId) {
     // RSG 試玩機不顯示 DEMO 文字，改由其試玩啟動參數辨識。
     let demo = /(?:[?&]wspath=RewardableSlotUser(?:&|$)|[?&]m=4(?:&|$))/i.test(location.search);
     let machineDialog = false;
+    const machineCloseCandidates = [];
     let startGame = false;
     let startGamePoint = null;
     let spinning = false;
@@ -406,6 +407,11 @@ async function sceneSnapshot(client, contextId) {
       const strings = (node._components || [])
         .map((component) => typeof component?.string === "string" ? component.string : null)
         .filter(Boolean);
+      const point = nodeRatio(node);
+      if (active && point && point.x > 0.5 && point.y < 0.4 &&
+          /(?:close|cancel|exit|btn[_-]?x|x[_-]?btn|關閉)/i.test(name)) {
+        machineCloseCandidates.push(point);
+      }
       if ((name === "stake" || name === "BetValue") && active && strings.length) stake = strings[0];
       if ((name === "balanceLabel" || name === "CreditValue") && active && strings.length) balance = strings[0];
       // DEMO 標籤位於可隱藏的使用者資訊父層；節點本身仍是測試機識別依據。
@@ -482,13 +488,56 @@ async function sceneSnapshot(client, contextId) {
       infiniteOption = true;
       infiniteOptionPoint = { x: Math.min(0.98, autoMaxOption.x + 0.0742), y: autoMaxOption.y };
     }
+    machineCloseCandidates.sort((left, right) => right.x - left.x || left.y - right.y);
+    const machineClose = machineCloseCandidates[0] || null;
     return {
-      stake, balance, demo, machineDialog, startGame, startGamePoint, spinning, autoSpinning,
+      stake, balance, demo, machineDialog, machineClose, startGame, startGamePoint, spinning, autoSpinning,
       autoDialog, infiniteOption, infiniteOptionPoint, autoMaxOption, autoButton, autoConfirm,
       stakeMinus, stakePlus,
       freeGameStart, freeGameFinish, freeGameTimes,
     };
   })()`, contextId);
+}
+
+async function closeMachineSelection(client, contextId) {
+  const fallbackPoints = [
+    { x: 0.852, y: 0.125 },
+    { x: 0.965, y: 0.095 },
+    { x: 0.98, y: 0.075 },
+    { x: 0.925, y: 0.11 },
+  ];
+  await sleep(1500);
+  for (let attempt = 1; attempt <= 14; attempt += 1) {
+    const before = await sceneSnapshot(client, contextId);
+    if (!before.machineDialog && before.stake !== null) return before;
+
+    const rect = await getFrameRect(client);
+    const points = before.machineClose
+      ? [before.machineClose, ...fallbackPoints]
+      : fallbackPoints;
+    const point = points[(attempt - 1) % points.length];
+    log(`關閉選擇機台嘗試 ${attempt}/14（${point.x.toFixed(3)}, ${point.y.toFixed(3)}）`);
+    await clickRelative(client, rect, point.x, point.y);
+
+    if (attempt === 5 || attempt === 10) {
+      await client.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape" });
+      await client.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape" });
+    }
+
+    const result = await waitForSceneCondition(
+      client,
+      contextId,
+      (state) => !state.machineDialog && state.stake !== null,
+      3000,
+    );
+    if (result && !result.machineDialog && result.stake !== null) {
+      await sleep(900);
+      const confirmed = await sceneSnapshot(client, contextId);
+      if (!confirmed.machineDialog && confirmed.stake !== null) return confirmed;
+    }
+    await sleep(600);
+  }
+  throw new Error("選擇機台視窗無法關閉");
 }
 
 async function waitForSceneCondition(client, contextId, predicate, timeoutMs) {
@@ -682,23 +731,8 @@ async function runDisplayRoutine(client, forcedGame = null) {
   if (!machine?.machineDialog && !machine?.stake) throw new Error("開始遊戲後未出現機台或押注介面");
   if (machine?.machineDialog) {
     log("關閉選擇機台");
-    await sleep(750);
-    let closed = false;
-    for (let attempt = 1; attempt <= 5; attempt += 1) {
-      await clickRelative(client, rect, 0.852, 0.125);
-      const result = await waitForSceneCondition(
-        client,
-        context.id,
-        (state) => !state.machineDialog,
-        1500,
-      );
-      if (result && !result.machineDialog) {
-        closed = true;
-        break;
-      }
-      log(`選擇機台仍存在，重試關閉 ${attempt}/5`);
-    }
-    if (!closed) throw new Error("選擇機台視窗無法關閉");
+    machine = await closeMachineSelection(client, context.id);
+    log("選擇機台已確認關閉");
   }
 
   await setButtonStatus(client, "展示：設定押注1");

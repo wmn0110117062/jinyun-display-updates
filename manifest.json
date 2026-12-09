@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "version": "2026.12.08.2",
+  "version": "2026.12.09.1",
   "script": "display_automation.js",
-  "sha256": "c12624ee93eeb0f7a68c8c36a7a68cc744ed13b62c7ca221292325c6ea4c67fe",
-  "signature": "EBV808Qi7PAyHFiOY3v0ziHgPBeWL7Zgziv0h06Q8UWlejtfF+LokdDMRDq3AumXPjVwoDLanWMR2rcc0tu8AA=="
+  "sha256": "568a2dc615eb694206239c00b4382ac02b862e9c0f0367fbae58578ad6883f42",
+  "signature": "e7qbilr8kjDzWdiLzBpm0G4AXQuIjfcWrDCENFPkFgPYVxpKYItkEqq6HrnYJhHWrzj7MBJ3NGQZfxbq9sTXAg=="
 }
